@@ -82,7 +82,9 @@ struct remi_provider : public tl::provider<remi_provider> {
     std::unordered_map<class_key, migration_class, class_key_hash>  m_migration_classes;
     tl::pool&                                                       m_pool;
     abt_io_instance_id                                              m_abtio;
-    std::unordered_map<uuid, std::unique_ptr<operation>, uuid_hash> m_op_in_progress;
+    // shared so that an operation outlives its removal from the map for as
+    // long as a handler is using it
+    std::unordered_map<uuid, std::shared_ptr<operation>, uuid_hash> m_op_in_progress;
     tl::mutex                                                       m_op_in_progress_mtx;
     tl::auto_remote_procedure                                       m_migration_start_rpc;
     tl::auto_remote_procedure                                       m_migration_mmap_rpc;
@@ -156,7 +158,7 @@ struct remi_provider : public tl::provider<remi_provider> {
         // store the operation into the map of pending operations
         {
             std::lock_guard<tl::mutex> guard(m_op_in_progress_mtx);
-            auto r = m_op_in_progress.insert(std::make_pair(std::get<2>(result), std::make_unique<operation>()));
+            auto r = m_op_in_progress.insert(std::make_pair(std::get<2>(result), std::make_shared<operation>()));
             auto& op        = r.first->second;
             op->m_fileset   = std::move(fileset);
             op->m_filesizes = std::move(filesizes);
@@ -173,7 +175,7 @@ struct remi_provider : public tl::provider<remi_provider> {
         std::pair<int32_t, int32_t> result = {0,0};
 
         // get the operation associated with the operation id
-        operation* op = nullptr;
+        std::shared_ptr<operation> op;
         {
             std::lock_guard<tl::mutex> guard(m_op_in_progress_mtx);
             auto it = m_op_in_progress.find(operation_id);
@@ -182,7 +184,7 @@ struct remi_provider : public tl::provider<remi_provider> {
                 req.respond(result);
                 return;
             }
-            op = it->second.get();
+            op = it->second;
         }
 
         {
@@ -229,7 +231,7 @@ struct remi_provider : public tl::provider<remi_provider> {
     {
         int ret;
         // get the operation associated with the operation id
-        operation* op = nullptr;
+        std::shared_ptr<operation> op;
         {
             std::lock_guard<tl::mutex> guard(m_op_in_progress_mtx);
             auto it = m_op_in_progress.find(operation_id);
@@ -238,7 +240,7 @@ struct remi_provider : public tl::provider<remi_provider> {
                 req.respond(ret);
                 return;
             }
-            op = it->second.get();
+            op = it->second;
         }
         // we found the operation, let's mmap some files!
 
@@ -326,7 +328,7 @@ struct remi_provider : public tl::provider<remi_provider> {
     {
         int ret;
         // get the operation associated with the operation id
-        operation* op = nullptr;
+        std::shared_ptr<operation> op;
         {
             std::lock_guard<tl::mutex> guard(m_op_in_progress_mtx);
             auto it = m_op_in_progress.find(operation_id);
@@ -335,7 +337,7 @@ struct remi_provider : public tl::provider<remi_provider> {
                 req.respond(ret);
                 return;
             }
-            op = it->second.get();
+            op = it->second;
         }
 
         std::lock_guard<tl::mutex> guard(op->m_mutex);
