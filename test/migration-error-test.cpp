@@ -5,9 +5,11 @@
  */
 /*
  * Error paths of the chunked (REMI_USE_ABTIO) protocol, which end with the
- * provider discarding the pending operation. Client and provider live in the
- * same process and no bulk transfer is involved.
+ * provider discarding the pending operation, and of the mmap (REMI_USE_MMAP)
+ * protocol. In all of them the provider must close the destination files.
+ * Client and provider live in the same process.
  */
+#include <dirent.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +46,33 @@ static const std::size_t FILE_SIZE   = 8192;
 
 static int before_migration(remi_fileset_t, void*) { return 0; }
 
+/* Number of files under dir that this process holds open. */
+static int count_open_files(const std::string& dir)
+{
+    int count = 0;
+    DIR* d = opendir("/proc/self/fd");
+    CHECK(d != NULL);
+    std::string prefix = dir + "/";
+    while(struct dirent* entry = readdir(d)) {
+        char target[4096];
+        std::string link = std::string("/proc/self/fd/") + entry->d_name;
+        ssize_t len = readlink(link.c_str(), target, sizeof(target));
+        if(len > 0 && std::string(target, len).compare(0, prefix.size(), prefix) == 0)
+            count++;
+    }
+    closedir(d);
+    return count;
+}
+
+/* The provider's handler may still be running when the client gets its
+ * response, so give it some time to close the files. */
+#define CHECK_FILES_CLOSED(mid, dir)                                    \
+    do {                                                                \
+        for(int t = 0; t < 100 && count_open_files(dir) != 0; t++)      \
+            margo_thread_sleep(mid, 10);                                \
+        CHECK(count_open_files(dir) == 0);                              \
+    } while(0)
+
 /* The destination cannot be written entirely: migrate_end reports it. */
 static void test_write_failure(remi_provider_handle_t ph,
         const std::string& src_dir, const std::string& dst_dir)
@@ -66,6 +95,7 @@ static void test_write_failure(remi_provider_handle_t ph,
 
     CHECK(setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
     CHECK(ret == REMI_ERR_IO);
+    CHECK(count_open_files(dst_dir) == 0);
 
     remi_fileset_free(fileset);
     CHECK(unlink((dst_dir + "/file").c_str()) == 0);
@@ -77,6 +107,7 @@ struct raw_client {
     tl::engine           engine;
     tl::provider_handle  ph;
     tl::remote_procedure start;
+    tl::remote_procedure mmap;
     tl::remote_procedure write;
     tl::remote_procedure end;
 
@@ -84,6 +115,7 @@ struct raw_client {
     : engine(mid)
     , ph(engine.self(), PROVIDER_ID)
     , start(engine.define("remi_migrate_start"))
+    , mmap(engine.define("remi_migrate_mmap"))
     , write(engine.define("remi_migrate_write"))
     , end(engine.define("remi_migrate_end")) {}
 
@@ -102,14 +134,17 @@ struct raw_client {
 };
 
 /* An invalid chunk makes migrate_write discard the operation. */
-static void test_invalid_chunk(raw_client& client, const std::string& dst_dir,
+static void test_invalid_chunk(margo_instance_id mid, raw_client& client,
+        const std::string& dst_dir,
         uint32_t file_number, std::size_t offset)
 {
     std::vector<char> data(16, 'x');
     uuid op_id = client.start_migration(dst_dir);
+    CHECK(count_open_files(dst_dir) == 1);
 
     int ret = client.write.on(client.ph)(op_id, file_number, offset, data);
     CHECK(ret == REMI_ERR_IO);
+    CHECK_FILES_CLOSED(mid, dst_dir);
 
     ret = client.write.on(client.ph)(op_id, (uint32_t)0, (std::size_t)0, data);
     CHECK(ret == REMI_ERR_INVALID_OPID);
@@ -120,8 +155,8 @@ static void test_invalid_chunk(raw_client& client, const std::string& dst_dir,
 }
 
 /* Same, while other chunks of the same operation are waiting to be written. */
-static void test_invalid_chunk_with_pending_writes(raw_client& client,
-        const std::string& dst_dir)
+static void test_invalid_chunk_with_pending_writes(margo_instance_id mid,
+        raw_client& client, const std::string& dst_dir)
 {
     std::vector<char> data(FILE_SIZE, 'x');
     uuid op_id = client.start_migration(dst_dir);
@@ -138,6 +173,55 @@ static void test_invalid_chunk_with_pending_writes(raw_client& client,
         else
             CHECK(ret == REMI_SUCCESS || ret == REMI_ERR_INVALID_OPID);
     }
+    CHECK_FILES_CLOSED(mid, dst_dir);
+
+    CHECK(unlink((dst_dir + "/file").c_str()) == 0);
+}
+
+/* The destination files cannot be resized: migrate_mmap discards the
+ * operation. */
+static void test_mmap_resize_failure(margo_instance_id mid,
+        remi_provider_handle_t ph, const std::string& src_dir,
+        const std::string& dst_dir)
+{
+    remi_fileset_t fileset = REMI_FILESET_NULL;
+    CHECK(remi_fileset_create("test", src_dir.c_str(), &fileset) == REMI_SUCCESS);
+    CHECK(remi_fileset_set_provider_id(fileset, PROVIDER_ID) == REMI_SUCCESS);
+    CHECK(remi_fileset_register_file(fileset, "file") == REMI_SUCCESS);
+
+    struct rlimit old_limit, new_limit;
+    CHECK(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    new_limit          = old_limit;
+    new_limit.rlim_cur = FILE_SIZE / 2;
+    CHECK(setrlimit(RLIMIT_FSIZE, &new_limit) == 0);
+
+    int status = 0;
+    int ret = remi_fileset_migrate(ph, fileset, dst_dir.c_str(),
+            REMI_KEEP_SOURCE, REMI_USE_MMAP, &status);
+
+    CHECK(setrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+    CHECK(ret == REMI_ERR_IO);
+    CHECK_FILES_CLOSED(mid, dst_dir);
+
+    remi_fileset_free(fileset);
+    CHECK(unlink((dst_dir + "/file").c_str()) == 0);
+}
+
+/* The client exposes less data than it announced: migrate_mmap fails and the
+ * operation is discarded. */
+static void test_mmap_size_mismatch(margo_instance_id mid, raw_client& client,
+        const std::string& dst_dir)
+{
+    std::vector<char> data(FILE_SIZE / 2, 'x');
+    std::vector<std::pair<void*,std::size_t>> segments = {{data.data(), data.size()}};
+    tl::bulk bulk = client.engine.expose(segments, tl::bulk_mode::read_only);
+    uuid op_id = client.start_migration(dst_dir);
+
+    int ret = client.mmap.on(client.ph)(op_id, bulk);
+    CHECK(ret == REMI_ERR_MIGRATION);
+    CHECK_FILES_CLOSED(mid, dst_dir);
+    std::pair<int32_t,int32_t> result = client.end.on(client.ph)(op_id);
+    CHECK(result.first == REMI_ERR_INVALID_OPID);
 
     CHECK(unlink((dst_dir + "/file").c_str()) == 0);
 }
@@ -180,15 +264,22 @@ int main(void)
     test_write_failure(ph, src_dir, dst_dir);
     {
         raw_client raw(mid);
-        test_invalid_chunk(raw, dst_dir, 1, 0);         // no such file
-        test_invalid_chunk(raw, dst_dir, 0, FILE_SIZE); // past the end
-        test_invalid_chunk_with_pending_writes(raw, dst_dir);
+        test_invalid_chunk(mid, raw, dst_dir, 1, 0);         // no such file
+        test_invalid_chunk(mid, raw, dst_dir, 0, FILE_SIZE); // past the end
+        test_invalid_chunk_with_pending_writes(mid, raw, dst_dir);
+        test_mmap_resize_failure(mid, ph, src_dir, dst_dir);
+        test_mmap_size_mismatch(mid, raw, dst_dir);
+        // left pending, for the provider's destruction below
+        raw.start_migration(dst_dir);
+        CHECK(count_open_files(dst_dir) == 1);
     }
 
     CHECK(remi_provider_handle_release(ph) == REMI_SUCCESS);
     CHECK(margo_addr_free(mid, addr) == HG_SUCCESS);
     CHECK(remi_client_finalize(client) == REMI_SUCCESS);
     CHECK(remi_provider_destroy(provider) == REMI_SUCCESS);
+    CHECK(count_open_files(dst_dir) == 0);
+    CHECK(unlink((dst_dir + "/file").c_str()) == 0);
     abt_io_finalize(abtio);
     margo_finalize(mid);
 

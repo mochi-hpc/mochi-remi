@@ -59,6 +59,13 @@ struct operation {
     std::vector<int>         m_fds;
     tl::mutex                m_mutex;
     int                      m_error = REMI_SUCCESS;
+
+    // closes the files of operations discarded before reaching migrate_end
+    ~operation() {
+        for(int fd : m_fds) {
+            close(fd);
+        }
+    }
 };
 
 struct class_key {
@@ -190,10 +197,11 @@ struct remi_provider : public tl::provider<remi_provider> {
         {
             std::lock_guard<tl::mutex> guard(op->m_mutex);
 
-            // close all the file descriptors
+            // close all the file descriptors now, before the "after" callback
             for(int fd : op->m_fds) {
                 close(fd);
             }
+            op->m_fds.clear();
 
             if(op->m_error != REMI_SUCCESS) {
                 result.first = op->m_error;
@@ -299,6 +307,7 @@ struct remi_provider : public tl::provider<remi_provider> {
 
         if(transferred != totalSize) {
             // XXX we should cleanup the files that were created
+            cleanup(true);
             ret = REMI_ERR_MIGRATION;
             req.respond(ret);
             return;
